@@ -1,6 +1,6 @@
 # Endo-NeRF++
 
-### Endo-NeRF++: Uncertainty-Aware Dynamic NeRF with Multi-Resolution Encoding for Surgical Scene Reconstruction**
+### Endo-NeRF++: Uncertainty-Aware Dynamic NeRF with Multi-Resolution Encoding for Surgical Scene Reconstruction
 
 <p align="center">
   <img src="assassets/Diagram final.jpg" width="800"/>

@@ -176,3 +176,17 @@ Uncertainty_Estimation_run_endonerf_helpers.py
 Adaptive_Sampling_run_endonerf.py
 Adaptive_Sampling_run_endonerf_helpers.py
 ```
+
+---
+
+## 📈 Uncertainty Evaluation
+
+The `Uncertainty_Evaluation/` directory contains the scripts used to evaluate the quality of the predicted uncertainty maps.
+
+| Script | Description |
+|--------|-------------|
+| `compute_error_maps.py` | Computes pixel-wise reconstruction error maps between the predicted and ground-truth RGB images. |
+| `evaluate_uncertainty.py` | Computes Pearson and Spearman correlation coefficients between reconstruction error and predicted uncertainty. |
+| `compute_ause.py` | Computes the Area Under the Sparsification Error (AUSE) metric and generates sparsification curves. |
+
+These scripts should be executed after generating the uncertainty maps using the uncertainty-aware Endo-NeRF++ model.

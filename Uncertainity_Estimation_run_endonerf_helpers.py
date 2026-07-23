@@ -531,8 +531,9 @@ class NeRFOriginal(nn.Module):
             self.feature_linear = nn.Linear(W, W)
             self.alpha_linear = nn.Linear(W, 1)
             self.rgb_linear = nn.Linear(W//2, output_color_ch)
-            self.uncertainty_linear = nn.Linear(W//2, 1)
-            nn.init.constant_(self.uncertainty_linear.bias, -1.0)
+            #self.uncertainty_linear = nn.Linear(W//2, 1)
+            self.uncertainty_head = nn.Sequential(nn.Linear(W//2, W//4), nn.ReLU(inplace=True), nn.Linear(W//4, 1))
+            nn.init.constant_(self.uncertainty_head[-1].bias, -1.0)
         
         else:
             self.output_linear = nn.Linear(W, output_ch)
@@ -556,7 +557,8 @@ class NeRFOriginal(nn.Module):
                 h = F.relu(h)
                 
             rgb = self.rgb_linear(h)
-            log_var = self.uncertainty_linear(h)
+            #log_var = self.uncertainty_linear(h)
+            log_var = self.uncertainty_head(h)
             outputs = torch.cat([rgb, alpha, log_var], -1)
             
         else:

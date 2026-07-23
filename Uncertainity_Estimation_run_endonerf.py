@@ -441,6 +441,7 @@ def raw2outputs(raw, z_vals, rays_d, raw_noise_std=0, white_bkgd=False, pytest=F
 
     rgb = torch.sigmoid(raw[...,:3])  # [N_rays, N_samples, 3]
     log_var = raw[...,4]
+    variance = torch.exp(log_var)       
 
     noise = 0.
     if raw_noise_std > 0.:
@@ -457,14 +458,9 @@ def raw2outputs(raw, z_vals, rays_d, raw_noise_std=0, white_bkgd=False, pytest=F
     weights = alpha * torch.cumprod(torch.cat([torch.ones((alpha.shape[0], 1)), 1.-alpha + 1e-10], -1), -1)[:, :-1]
     rgb_map = torch.sum(weights[...,None] * rgb, -2)  # [N_rays, 3]
     
-    #uncertainty_map = torch.max(log_var, dim=-1)[0]   #option A
-   
-    #weighted_log_var = log_var * weights                               #option B
-    #uncertainty_map = torch.max(weighted_log_var, dim=-1)[0]
-
-    #uncertainty_map = log_var[..., -1]                              #option C
-    #uncertainty_map = torch.var(log_var, dim=-1)                    #option D 
-    uncertainty_map = torch.sum(weights ** 2, dim=-1)
+    rendered_var = torch.sum(weights * variance, dim=-1)
+    uncertainty_map = torch.log(rendered_var + 1e-8)
+    
 
     
     depth_map = torch.sum(weights * z_vals * torch.norm(rays_d[...,None,:], dim=-1), -1)
@@ -787,6 +783,7 @@ def config_parser():
                         help='frequency of render_poses video saving')
     parser.add_argument("--video_fps",  type=int, default=30,
                         help='FPS of render_poses video')
+    parser.add_argument("--lambda_unc", type=float, default=0.01)
     
 
     return parser
@@ -1091,12 +1088,24 @@ def train():
             target_s = target_s * mask_s
         
         #Updated part for uncertainity
-        mse_loss = img2mse(rgb, target_s)
         log_var = extras['uncertainty_map']
         log_var = torch.clamp(log_var, min=-6.0, max=3.0)
         var = torch.exp(log_var)
-        sigma = torch.exp(0.5 * log_var)  # for monitoring only
-        corr = torch.corrcoef(torch.stack([(rgb - target_s).abs().mean(-1).flatten(),sigma.flatten()]))[0, 1]
+        sigma = torch.sqrt(var)
+        rgb_error = ((rgb - target_s) ** 2).mean(-1)
+        uncertainty_loss = (rgb_error / (2.0 * var)+ 0.5 * log_var).mean()
+        with torch.no_grad():
+            if rgb_error.std() > 1e-8 and sigma.std() > 1e-8:
+                corr = torch.corrcoef(
+                    torch.stack([
+                        rgb_error.flatten(),
+                        sigma.flatten()
+                    ])
+                )[0,1]
+            else:
+                corr = torch.tensor(0.0, device=rgb.device)
+                
+        
         
         if i % 100 == 0:
             print("Error-Sigma Corr:", corr.item())
@@ -1136,8 +1145,15 @@ def train():
                     tv_loss += ((extras['position_delta_0'] - extras_next['position_delta_0']).pow(2)).sum()
             tv_loss = tv_loss * args.tv_loss_weight
         
-        loss = img_loss + tv_loss
-
+        #loss = (img_loss + args.lambda_unc * uncertainty_loss + tv_loss)
+        if global_step < 5000:
+            loss = img_loss + tv_loss
+        else:
+            loss = (
+                img_loss
+                + args.lambda_unc * uncertainty_loss
+                + tv_loss
+            )
 
 
         if depth_maps is not None:

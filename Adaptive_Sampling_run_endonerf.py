@@ -440,32 +440,34 @@ def raw2outputs(raw, z_vals, rays_d, raw_noise_std=0, white_bkgd=False, pytest=F
     dists = dists * torch.norm(rays_d[...,None,:], dim=-1)
 
     rgb = torch.sigmoid(raw[...,:3])  # [N_rays, N_samples, 3]
-    log_var = raw[...,4]
-
+    #Clamp log variance for numerical stability
+    rgb = torch.sigmoid(raw[..., :3])
+    log_var = torch.clamp(raw[..., 4], -10.0, 5.0)
+    variance = torch.exp(log_var)
+    
     noise = 0.
     if raw_noise_std > 0.:
         noise = torch.randn(raw[...,3].shape) * raw_noise_std
-
-        # Overwrite randomly sampled data if pytest
         if pytest:
             np.random.seed(0)
-            noise = np.random.rand(*list(raw[...,3].shape)) * raw_noise_std
-            noise = torch.Tensor(noise)
-
-    alpha = raw2alpha(raw[...,3] + noise, dists)  # [N_rays, N_samples]
-    # weights = alpha * tf.math.cumprod(1.-alpha + 1e-10, -1, exclusive=True)
-    weights = alpha * torch.cumprod(torch.cat([torch.ones((alpha.shape[0], 1)), 1.-alpha + 1e-10], -1), -1)[:, :-1]
-    rgb_map = torch.sum(weights[...,None] * rgb, -2)  # [N_rays, 3]
+            noise = torch.Tensor(np.random.rand(*list(raw[...,3].shape)) * raw_noise_std)
     
-    #uncertainty_map = torch.max(log_var, dim=-1)[0]   #option A
-   
-    #weighted_log_var = log_var * weights                               #option B
-    #uncertainty_map = torch.max(weighted_log_var, dim=-1)[0]
-
-    #uncertainty_map = log_var[..., -1]                              #option C
-    #uncertainty_map = torch.var(log_var, dim=-1)                    #option D 
-    variance = torch.exp(torch.clamp(log_var, -10, 10))
-    uncertainty_map = torch.sum(weights * variance,dim=-1)
+    alpha = raw2alpha(raw[...,3] + noise, dists)
+    weights = alpha * torch.cumprod(
+        torch.cat([torch.ones((alpha.shape[0],1), device=alpha.device),
+                   1.-alpha+1e-10], -1), -1
+    )[:, :-1]
+    
+    rgb_map = torch.sum(weights[..., None] * rgb, -2)
+    
+    rgb_diff = ((rgb - rgb_map[..., None, :]) ** 2).sum(-1)
+    weight_sum = weights.sum(-1)
+    
+    predictive_var = (weights * (variance + rgb_diff)).sum(-1) / (weight_sum + 1e-8)
+    predictive_var = torch.clamp(predictive_var, 1e-6, 20.0)
+    
+    uncertainty_map = torch.log(predictive_var)
+        
 
     
     depth_map = torch.sum(weights * z_vals * torch.norm(rays_d[...,None,:], dim=-1), -1)
@@ -592,19 +594,10 @@ def render_rays(ray_batch,
             else:
                 with torch.no_grad():
                     raw, _ = network_query_fn(pts, viewdirs, frame_time, network_fn)
-                    #print("raw shape:", raw.shape)
                     _, _, _, weights, _, _ = raw2outputs(raw, z_vals, rays_d, raw_noise_std, white_bkgd, pytest=pytest)
-                     
 
             z_vals_mid = .5 * (z_vals[...,1:] + z_vals[...,:-1])
-            #z_samples = importance_sampling_ray(z_vals_mid, weights[...,1:-1], N_importance, det=(perturb==0.), pytest=pytest)
-            
-            sample_unc = torch.exp(torch.clamp(raw[...,4], -10, 10))
-            sample_unc = sample_unc[...,1:-1]
-            sample_unc = sample_unc / (sample_unc.max(dim=-1, keepdim=True)[0]+ 1e-6)
-            adaptive_weights = (weights[...,1:-1]*(1.0 + 0.10 * sample_unc))
-            adaptive_weights = adaptive_weights + 1e-5
-            z_samples = importance_sampling_ray(z_vals_mid,adaptive_weights,N_importance,det=(perturb==0.),pytest=pytest)
+            z_samples = importance_sampling_ray(z_vals_mid, weights[...,1:-1], N_importance, det=(perturb==0.), pytest=pytest)
             z_samples = z_samples.detach()
             z_vals, _ = torch.sort(torch.cat([z_vals, z_samples], -1), -1)
 
@@ -797,6 +790,7 @@ def config_parser():
                         help='frequency of render_poses video saving')
     parser.add_argument("--video_fps",  type=int, default=30,
                         help='FPS of render_poses video')
+    parser.add_argument("--lambda_unc", type=float, default=0.01)
     
 
     return parser
@@ -950,6 +944,9 @@ def train():
     images = torch.Tensor(images).to(device)
     poses = torch.Tensor(poses).to(device)
     times = torch.Tensor(times).to(device)
+     ############ Uncertainty Buffer ################
+    uncertainty_buffer = torch.full((images.shape[0], H, W), 0.1, device=device)
+    
     if masks is not None:
         masks = torch.Tensor(masks).to(device)
         if nerf_model_extras['ray_importance_maps'] is None:
@@ -1037,12 +1034,54 @@ def train():
                     coords = torch.stack(torch.meshgrid(torch.linspace(0, H-1, H), torch.linspace(0, W-1, W)), -1)  # (H, W, 2)
 
                 coords = torch.reshape(coords, [-1,2])  # (H * W, 2)
+                     ############New Code #######################
                 if masks is None or args.no_mask_raycast:
-                    select_inds = np.random.choice(coords.shape[0], size=[N_rand], replace=False)  # (N_rand,)
-                elif masks is not None:
-                    select_inds, _, cdf = importance_sampling_coords(ray_importance_map[coords[:, 0].long(), coords[:, 1].long()].unsqueeze(0), N_rand)
+
+                    if i < 5000:
+                        select_inds = torch.randperm(coords.shape[0], device=device)[:N_rand]
+                
+                    else:
+                        prob = uncertainty_buffer[img_i][
+                            coords[:, 0].long(),
+                            coords[:, 1].long()
+                        ]
+                
+                        # Smooth uncertainty distribution
+                        prob = torch.clamp(prob, min=1e-6)
+                        temperature = 0.7
+                        prob = prob ** temperature
+                        prob = prob / prob.sum()
+                
+                        num_unc = int(0.30 * N_rand)
+                        num_rand = N_rand - num_unc
+                
+                        unc_idx = torch.multinomial(
+                        prob,
+                        num_unc,
+                        replacement=False)
+                    
+                        mask = torch.ones(coords.shape[0], dtype=torch.bool, device=device)
+                        mask[unc_idx] = False
+                        
+                        remaining = torch.nonzero(mask, as_tuple=False).squeeze(1)
+                        
+                        perm = torch.randperm(remaining.shape[0], device=device)
+                        
+                        rand_idx = remaining[perm[:num_rand]]
+                        
+                        select_inds = torch.cat([unc_idx, rand_idx])
+                        
+                        select_inds = select_inds[
+                            torch.randperm(select_inds.shape[0], device=device)
+                        ]
+                            
+                else:
+                    select_inds, _, cdf = importance_sampling_coords(
+                        ray_importance_map[coords[:,0].long(), coords[:,1].long()].unsqueeze(0),
+                        N_rand
+                    )
                     select_inds = torch.max(torch.zeros_like(select_inds), select_inds)
-                    select_inds = torch.min((coords.shape[0] - 1) * torch.ones_like(select_inds), select_inds)
+                    select_inds = torch.min((coords.shape[0]-1) * torch.ones_like(select_inds), select_inds)
                     select_inds = select_inds.squeeze(0)
                     
                 select_coords = coords[select_inds].long()  # (N_rand, 2)
@@ -1072,7 +1111,14 @@ def train():
         rgb, disp, acc, extras = render(H, W, focal, chunk=args.chunk, rays=batch_rays, frame_time=frame_time,
                                                 verbose=i < 10, retraw=True,
                                                 **render_kwargs_train)
-
+        ########New Code #####
+        ######## New Code #####
+        with torch.no_grad():
+            uncertainty_buffer[img_i, select_coords[:,0], select_coords[:,1]] = (
+                0.9 * uncertainty_buffer[img_i, select_coords[:,0], select_coords[:,1]]
+                + 0.1 * torch.exp(extras["uncertainty_map"].detach())
+            )
+                    
         if args.add_tv_loss:
             frame_time_prev = times[img_i - 1] if img_i > 0 else None
             frame_time_next = times[img_i + 1] if img_i < times.shape[0] - 1 else None
@@ -1101,38 +1147,50 @@ def train():
             target_s = target_s * mask_s
         
         #Updated part for uncertainity
-        img_loss = img2mse(rgb, target_s)
-
-        variance = torch.clamp(
-            extras['uncertainty_map'],
-            min=1e-6,
-            max=10.0
-        )
+        log_var = extras['uncertainty_map']
+        log_var = torch.clamp(log_var, min=-6.0, max=3.0)
+        var = torch.exp(log_var)
+        sigma = torch.sqrt(var)
+        rgb_error = ((rgb - target_s) ** 2).mean(-1)
+        uncertainty_loss = (rgb_error / (2.0 * var)+ 0.5 * log_var).mean()
+        with torch.no_grad():
+            if rgb_error.std() > 1e-8 and sigma.std() > 1e-8:
+                corr = torch.corrcoef(
+                    torch.stack([
+                        rgb_error.flatten(),
+                        sigma.flatten()
+                    ])
+                )[0,1]
+            else:
+                corr = torch.tensor(0.0, device=rgb.device)
+                
         
-        sigma = torch.sqrt(variance)
-        
-        rgb_error = ((rgb - target_s)**2).mean(-1)
-        
-        uncertainty_loss = (
-            rgb_error / (2.0 * variance)
-            + 0.5 * torch.log(variance)
-        ).mean()
         
         if i % 100 == 0:
-            corr = torch.corrcoef(
-                torch.stack([
-                    (rgb - target_s).abs().mean(-1).flatten(),
-                    sigma.flatten()
-                ])
-            )[0,1]
+            print("Error-Sigma Corr:", corr.item())
         
+        if torch.isnan(log_var).any():
+            print("NaN in log_var")
+        
+        if torch.isnan(rgb).any():
+            print("NaN in rgb")
+        
+        if torch.isnan(target_s).any():
+            print("NaN in target")
+        
+        if i % 10 == 0:
             print(
-                f"Corr={corr.item():.3f}, "
-                f"sigma_mean={sigma.mean().item():.3f}, "
-                f"sigma_max={sigma.max().item():.3f}"
+                "sigma mean:", sigma.mean().item(),
+                "sigma std :", sigma.std().item(),
+                "sigma max:", sigma.max().item(),
+                "sigma min:", sigma.min().item()
             )
-        
+            
+        img_loss = img2mse(rgb, target_s)
         psnr = mse2psnr(img_loss)
+
+
+        
 
         tv_loss = 0
         if args.add_tv_loss:
@@ -1146,14 +1204,13 @@ def train():
                     tv_loss += ((extras['position_delta_0'] - extras_next['position_delta_0']).pow(2)).sum()
             tv_loss = tv_loss * args.tv_loss_weight
         
-        uncertainty_weight = 0.05
-
+        #loss = (img_loss + args.lambda_unc * uncertainty_loss + tv_loss)
+        warmup = min(global_step / 5000.0, 1.0)
         loss = (
             img_loss
-            + uncertainty_weight * uncertainty_loss
+            + warmup * args.lambda_unc * uncertainty_loss
             + tv_loss
         )
-
 
 
         if depth_maps is not None:

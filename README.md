@@ -36,8 +36,8 @@ Endo-NeRF++ improves reconstruction quality and robustness compared to baseline 
 
 ---
 
-## 🔗 Project Page
-https://github.com/gousiya26-I/EndoNerf-plusplus
+## 🔗 Paper Link
+[https://arxiv.org/abs/2607.27825]
 
 ---
 
